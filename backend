@@ -1,0 +1,315 @@
+// PriceLock Price Tracker - Built for Gaming Laptop "Ransom" System
+// Optimized for popular gaming laptops that frequently go on sale
+
+const axios = require('axios');
+const cheerio = require('cheerio');
+const { GAMING_LAPTOP_TARGETS, TRACKING_CONFIG } = require('./laptop-database');
+
+class PriceLockTracker {
+  constructor() {
+    this.userAgents = [
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:89.0) Gecko/20100101 Firefox/89.0'
+    ];
+    
+    this.keepaApiKey = process.env.KEEPA_API_KEY;
+    this.bestBuyApiKey = process.env.BESTBUY_API_KEY;
+  }
+
+  // === BEST BUY TRACKING (Free API) ===
+  async trackBestBuy(sku) {
+    try {
+      const url = `https://api.bestbuy.com/v1/products/${sku}.json?apiKey=${this.bestBuyApiKey}`;
+      const response = await axios.get(url);
+      const product = response.data;
+      
+      return {
+        retailer: 'Best Buy',
+        sku: sku,
+        name: product.name,
+        price: product.salePrice || product.regularPrice,
+        originalPrice: product.regularPrice,
+        url: product.url,
+        inStock: product.onlineAvailability,
+        lastUpdated: new Date(),
+        onSale: product.salePrice < product.regularPrice,
+        discountPercent: product.salePrice ? 
+          Math.round(((product.regularPrice - product.salePrice) / product.regularPrice) * 100) : 0
+      };
+    } catch (error) {
+      console.error(`Best Buy tracking error for SKU ${sku}:`, error.message);
+      return null;
+    }
+  }
+
+  // === AMAZON TRACKING (via Keepa API) ===
+  async trackAmazon(asin) {
+    if (!this.keepaApiKey) {
+      console.warn('Keepa API key not found, skipping Amazon tracking');
+      return null;
+    }
+
+    try {
+      const url = `https://api.keepa.com/product?key=${this.keepaApiKey}&domain=1&asin=${asin}&stats=180&history=1`;
+      const response = await axios.get(url);
+      const product = response.data.products[0];
+      
+      if (!product) return null;
+
+      const currentPrice = this.parseKeepaPrice(product.data.NEW);
+      const avgPrice30Days = product.stats ? product.stats.avg30[0] : currentPrice;
+      
+      return {
+        retailer: 'Amazon',
+        asin: asin,
+        name: product.title,
+        price: currentPrice,
+        avgPrice30Days: avgPrice30Days,
+        url: `https://amazon.com/dp/${asin}`,
+        lastUpdated: new Date(),
+        priceHistory: product.data.NEW,
+        onSale: currentPrice < avgPrice30Days * 0.95, // 5% below 30-day avg
+        discountPercent: avgPrice30Days ? 
+          Math.round(((avgPrice30Days - currentPrice) / avgPrice30Days) * 100) : 0
+      };
+    } catch (error) {
+      console.error(`Amazon tracking error for ASIN ${asin}:`, error.message);
+      return null;
+    }
+  }
+
+  // === NEWEGG SCRAPING (No public API) ===
+  async trackNewegg(productUrl) {
+    try {
+      const response = await axios.get(productUrl, {
+        headers: {
+          'User-Agent': this.getRandomUserAgent(),
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'en-US,en;q=0.5',
+          'Accept-Encoding': 'gzip, deflate',
+          'Connection': 'keep-alive'
+        },
+        timeout: 10000
+      });
+      
+      const $ = cheerio.load(response.data);
+      
+      // Newegg price selectors (update if they change)
+      const priceText = $('.price-current').first().text() || 
+                       $('.price-current-label').first().next().text() ||
+                       $('[data-testid="product-price"]').text();
+      
+      const price = parseFloat(priceText.replace(/[^\d.]/g, ''));
+      const name = $('h1').text().trim() || $('[data-testid="product-title"]').text().trim();
+      const inStock = !$('.btn-message').text().toLowerCase().includes('out of stock') &&
+                     !$('.product-inventory').text().toLowerCase().includes('out of stock');
+      
+      if (!price || !name) {
+        throw new Error('Could not parse price or name from Newegg');
+      }
+      
+      return {
+        retailer: 'Newegg',
+        name: name,
+        price: price,
+        url: productUrl,
+        inStock: inStock,
+        lastUpdated: new Date(),
+        onSale: false, // Hard to determine without historical data
+        discountPercent: 0
+      };
+    } catch (error) {
+      console.error(`Newegg tracking error:`, error.message);
+      return null;
+    }
+  }
+
+  // === CORE TRACKING FUNCTION ===
+  async trackAllPrices() {
+    const results = [];
+    
+    for (const [modelKey, laptop] of Object.entries(GAMING_LAPTOP_TARGETS)) {
+      console.log(`\n🔍 Tracking: ${laptop.name}`);
+      
+      const laptopResults = {
+        model: modelKey,
+        name: laptop.name,
+        specs: laptop.specs,
+        targetPriceRange: laptop.targetPriceRange,
+        retailers: []
+      };
+      
+      // Track each retailer for this laptop
+      for (const [retailerName, retailerInfo] of Object.entries(laptop.retailers)) {
+        let priceData = null;
+        
+        try {
+          switch (retailerName) {
+            case 'bestbuy':
+              priceData = await this.trackBestBuy(retailerInfo.sku);
+              break;
+            case 'amazon':
+            case 'amazon_alt':
+              priceData = await this.trackAmazon(retailerInfo.asin);
+              break;
+            case 'newegg':
+              priceData = await this.trackNewegg(retailerInfo.url);
+              break;
+          }
+          
+          if (priceData) {
+            laptopResults.retailers.push(priceData);
+            console.log(`  ✅ ${priceData.retailer}: $${priceData.price} ${priceData.onSale ? '(ON SALE!)' : ''}`);
+          }
+        } catch (error) {
+          console.log(`  ❌ ${retailerName}: Failed to track`);
+        }
+        
+        // Rate limiting - be nice to retailers
+        await this.sleep(1500);
+      }
+      
+      // Find best price across retailers
+      if (laptopResults.retailers.length > 0) {
+        laptopResults.bestPrice = Math.min(...laptopResults.retailers.map(r => r.price));
+        laptopResults.bestRetailer = laptopResults.retailers.find(r => r.price === laptopResults.bestPrice);
+        
+        // Check if any active ransoms would be triggered
+        laptopResults.ransomAlert = this.checkRansomTriggers(laptopResults);
+      }
+      
+      results.push(laptopResults);
+    }
+    
+    return results;
+  }
+
+  // === RANSOM LOGIC ===
+  checkRansomTriggers(laptopData) {
+    // This would check against active user ransoms in your database
+    // For now, simulate with common target prices
+    
+    const simulatedRansoms = [
+      { targetPrice: 1200, userEmail: 'user1@test.com', ransomAmount: 3 },
+      { targetPrice: 999, userEmail: 'user2@test.com', ransomAmount: 3 }
+    ];
+    
+    const triggeredRansoms = [];
+    
+    simulatedRansoms.forEach(ransom => {
+      if (laptopData.bestPrice <= ransom.targetPrice) {
+        const savings = ransom.targetPrice - laptopData.bestPrice;
+        if (savings >= TRACKING_CONFIG.minimumSavingsForSuccess) {
+          triggeredRansoms.push({
+            ...ransom,
+            actualPrice: laptopData.bestPrice,
+            savings: savings,
+            retailer: laptopData.bestRetailer.retailer,
+            url: laptopData.bestRetailer.url
+          });
+        }
+      }
+    });
+    
+    return triggeredRansoms;
+  }
+
+  // === SUCCESS NOTIFICATION ===
+  async notifyRansomSuccess(ransomData) {
+    // This would integrate with your notification system (email, SMS, push)
+    console.log(`\n🎉 RANSOM SUCCESS!`);
+    console.log(`User: ${ransomData.userEmail}`);
+    console.log(`Target: $${ransomData.targetPrice}`);
+    console.log(`Actual: $${ransomData.actualPrice}`);
+    console.log(`Savings: $${ransomData.savings}`);
+    console.log(`Your fee (5%): $${(ransomData.savings * 0.05).toFixed(2)}`);
+    console.log(`User net savings: $${(ransomData.savings * 0.95).toFixed(2)}`);
+    console.log(`Retailer: ${ransomData.retailer}`);
+    console.log(`URL: ${ransomData.url}`);
+    
+    // Calculate PriceLock's revenue
+    const priceLockFee = ransomData.savings * 0.05;
+    const userNetSavings = ransomData.savings * 0.95;
+    
+    return {
+      success: true,
+      priceLockRevenue: priceLockFee,
+      userNetSavings: userNetSavings,
+      ransomReturned: 3 // Always return the $3 ransom
+    };
+  }
+
+  // === UTILITY FUNCTIONS ===
+  parseKeepaPrice(priceData) {
+    if (!priceData || priceData.length < 2) return null;
+    const latestPrice = priceData[priceData.length - 1];
+    return latestPrice === -1 ? null : latestPrice / 100; // Keepa stores in cents
+  }
+
+  getRandomUserAgent() {
+    return this.userAgents[Math.floor(Math.random() * this.userAgents.length)];
+  }
+
+  sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  // === DEAL ANALYSIS ===
+  analyzeDealPotential(laptopData) {
+    const { targetPriceRange, bestPrice } = laptopData;
+    
+    if (!bestPrice) return null;
+    
+    const currentPosition = (bestPrice - targetPriceRange.min) / (targetPriceRange.max - targetPriceRange.min);
+    
+    return {
+      dealScore: Math.max(0, 1 - currentPosition), // 0-1 scale, higher is better deal
+      recommendation: currentPosition < 0.3 ? 'excellent_deal' :
+                     currentPosition < 0.6 ? 'good_deal' :
+                     currentPosition < 0.8 ? 'fair_deal' : 'expensive',
+      potentialSavings: targetPriceRange.max - bestPrice,
+      ransomSuccess: bestPrice <= targetPriceRange.min * 1.1 // Within 10% of minimum
+    };
+  }
+}
+
+// === USAGE EXAMPLE ===
+async function runPriceLockTracker() {
+  console.log('🚀 Starting PriceLock Gaming Laptop Tracker...\n');
+  
+  const tracker = new PriceLockTracker();
+  const results = await tracker.trackAllPrices();
+  
+  console.log('\n📊 TRACKING SUMMARY:');
+  
+  results.forEach(laptop => {
+    if (laptop.retailers.length > 0) {
+      console.log(`\n${laptop.name}:`);
+      console.log(`  Best Price: $${laptop.bestPrice} at ${laptop.bestRetailer.retailer}`);
+      
+      const analysis = tracker.analyzeDealPotential(laptop);
+      if (analysis) {
+        console.log(`  Deal Score: ${(analysis.dealScore * 100).toFixed(0)}% (${analysis.recommendation})`);
+        console.log(`  Potential Savings: $${analysis.potentialSavings}`);
+      }
+      
+      if (laptop.ransomAlert && laptop.ransomAlert.length > 0) {
+        console.log(`  🎯 RANSOM TRIGGERED: ${laptop.ransomAlert.length} users!`);
+        laptop.ransomAlert.forEach(ransom => {
+          tracker.notifyRansomSuccess(ransom);
+        });
+      }
+    }
+  });
+  
+  console.log('\n✅ Tracking complete!');
+  return results;
+}
+
+module.exports = { PriceLockTracker, runPriceLockTracker };
+
+// Run if called directly
+if (require.main === module) {
+  runPriceLockTracker().catch(console.error);
+}
